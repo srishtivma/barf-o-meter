@@ -1,0 +1,280 @@
+"""Official advisories (police / PWD / district notices), news reports and traveller reports.
+
+Advisories are free text like "Manali-Leh road closed beyond Solang Nala, only 4x4 allowed
+till Atal Tunnel". We turn them into km ranges ("spans") on every road they mention:
+  - with Amazon Bedrock when BEDROCK_MODEL_ID is set,
+  - otherwise with a simple keyword parser (works offline).
+Spans are stored per road (corridor), so the same notice lands in the right place on any trip,
+in either direction. Official advisories always override the forecast. News reports are newest-wins
+and expire after a day. Traveller reports fade with age.
+"""
+import json
+import os
+import re
+from datetime import datetime
+
+from .route import all_corridors, place_km, span_on_trip
+
+STATUSES = ["closed", "4x4_only", "caution", "open"]
+REPORT_HALF_LIFE_H = 3.0     # a report loses half its weight every 3 hours
+REPORT_MIN_WEIGHT = 0.25     # ignored after ~6 hours
+REPORT_RADIUS_KM = 3.0
+SINGLE_PLACE_KM = 2.0        # a notice about one place covers this far either side of it
+
+OPEN_RE = re.compile(r"\b(re-?open(?:ed|s|ing)?|restored|resum(?:ed|es|ing)|opened|open|cleared for traffic"
+                     r"|traffic (?:restored|resumes|moving))\b")
+CLOSED_RE = re.compile(r"\b(closed|closure|closes|blocked|blocks|shut|shuts|suspended|halted|cut off|band)\b")
+FOURX4_RE = re.compile(r"4\s*[x×]\s*4|four[- ]wheel|\b4wd\b")
+CAUTION_RE = re.compile(r"\b(stranded|stuck|slippery|chains|one-way|advisory|avoid|caution|landslide|avalanche"
+                        r"|snowfall|snowbound|black ice|frozen)\b")
+MANY_ROADS_RE = re.compile(r"\b\d+\s+roads?\b")
+HIGHWAY_NAME = re.compile(r"\b[a-z]+\s*[-–]\s*[a-z]+\s+(?:national highway|highway|road|link|route|stretch)\b")
+LOCATION_WORDS = re.compile(r"\b(beyond|between|from|near|at|after|till|until|ahead of|on)\b")
+
+
+def classify(text, news=False):
+    """closed / 4x4_only / open / caution, or None when a news headline says nothing about roads."""
+    t = text.lower()
+    if FOURX4_RE.search(t) and (re.search(r"\b(only|allowed|except|permitted)\b", t) or not CLOSED_RE.search(t)):
+        return "4x4_only"
+    hits = [(m.start(), s) for s, rx in (("open", OPEN_RE), ("closed", CLOSED_RE)) for m in [rx.search(t)] if m]
+    if hits:
+        status = min(hits)[1]
+        if news and status == "closed" and MANY_ROADS_RE.search(t):
+            return "caution"    # "150 roads closed in Himachal" is a state-wide count, not our road
+        return status
+    if CAUTION_RE.search(t):
+        return "caution"
+    return None if news else "caution"
+
+
+CAUTION_TOPICS = [
+    (r"\b(stranded|stuck|traffic jam|jams?|queues?)\b", "Vehicles stuck"),
+    (r"avalanche", "Avalanche warning"),
+    (r"landslide|shooting stones", "Landslide"),
+    (r"slippery|black ice|frozen|freez", "Slippery roads"),
+    (r"advisory|avoid|caution", "Travel advisory"),
+    (r"snow", "Snowfall reported"),
+    (r"one-way", "One-way traffic"),
+]
+
+
+def caution_topic(text):
+    t = text.lower()
+    return next((label for rx, label in CAUTION_TOPICS if re.search(rx, t)), "Caution")
+
+
+REGION_NAMES = re.compile(r"\bjammu\s*(?:and|&|-)?\s*kashmir\b|\bkullu district\b|\bshimla district\b")
+
+
+def _mentioned_places(route, text):
+    """Places on this road named in the text, in road order."""
+    t = REGION_NAMES.sub(" ", text.lower().replace("–", "-"))   # "Jammu & Kashmir police" is not the town of Jammu
+    found = set()
+    for alias, name in route.get("aliases", {}).items():
+        if alias in t:
+            found.add(name)
+    for w in route["waypoints"]:
+        if re.search(r"\b" + re.escape(w["name"].lower()) + r"\b", t):
+            found.add(w["name"])
+    for tn in route.get("tunnels", []):
+        if tn["name"] != "Tunnel" and tn["name"].lower().replace("–", "-") in t:
+            found.add(tn["name"])
+
+    def km(name):
+        k = place_km(route, name)
+        return min(k) if k else 1e9
+    return sorted(found, key=km)
+
+
+def _names_road(route, text):
+    t = text.lower().replace("–", "-")
+    return any(n in t for n in route.get("road_names", []))
+
+
+def _road_section(route, text):
+    """'Tangmarg-Gulmarg road' -> both ends, when both are places on this road."""
+    for m in HIGHWAY_NAME.finditer(text.lower().replace("–", "-")):
+        ends = [p.strip() for p in re.split(r"\s*-\s*", m.group(0).rsplit(" ", 1)[0].replace("national", ""))]
+        names = [_mentioned_places(route, e) for e in ends[:2]]
+        if len(names) == 2 and names[0] and names[1]:
+            return [names[0][0], names[1][0]]
+    return []
+
+
+def parse_with_keywords(route, text):
+    t = text.lower()
+    # "Manali-Leh highway" names the road, not the closed stretch.
+    t_places = HIGHWAY_NAME.sub(" ", t)
+    m = LOCATION_WORDS.search(t_places)
+    places = _mentioned_places(route, t_places[m.start():]) if m else []
+    if not places:
+        places = _mentioned_places(route, t_places)
+    if not places:
+        places = _road_section(route, t)
+    # "beyond Solang" / "after Sissu" mean "from there to the end"; "after snowfall" does not.
+    beyond = bool(re.search(r"\b(beyond|ahead of)\b", t)) or any(
+        re.search(r"\bafter\s+(the\s+)?" + re.escape(p.lower()), t) for p in places)
+    return {"status": classify(text), "places": places, "beyond": beyond, "parser": "keywords"}
+
+
+BEDROCK_PROMPT = """You read Indian road advisories for the road: {places}.
+Return ONLY a JSON object, no other text:
+{{"status": "closed" | "4x4_only" | "caution" | "open",
+  "places": [names copied exactly from the road's list that the advisory covers, in road order],
+  "beyond": true if the advisory applies from the first place to the end of the road, else false,
+  "reason": "short reason in plain English"}}
+Advisory: {text}"""
+
+
+def parse_with_bedrock(route, text, model_id):
+    import boto3  # available in AWS Lambda
+    names = [w["name"] for w in route["waypoints"]] + [t["name"] for t in route.get("tunnels", [])]
+    client = boto3.client("bedrock-runtime")
+    resp = client.converse(
+        modelId=model_id,
+        messages=[{"role": "user", "content": [{"text": BEDROCK_PROMPT.format(places=", ".join(names), text=text)}]}],
+        inferenceConfig={"maxTokens": 300, "temperature": 0},
+    )
+    raw = resp["output"]["message"]["content"][0]["text"]
+    match = re.search(r"\{.*\}", raw, re.S)
+    data = json.loads(match.group(0)) if match else {}
+    status = data.get("status") if data.get("status") in STATUSES else "caution"
+    places = [p for p in data.get("places", []) if p in names]   # never trust names the model invents
+    return {"status": status, "places": places, "beyond": bool(data.get("beyond")),
+            "reason": str(data.get("reason", ""))[:200], "parser": "bedrock"}
+
+
+def _spans(route, parsed, whole_road, each_place=False):
+    """km ranges on this road for the parsed advisory (empty if it isn't on this road).
+
+    each_place: a news caution like "snow in Kufri and Narkanda" covers each place, not everything between.
+    """
+    end_km = route["length_km"]
+
+    def around(k):
+        return max(0, k - SINGLE_PLACE_KM), min(end_km, k + SINGLE_PLACE_KM)
+
+    groups = [place_km(route, p) for p in parsed["places"]]
+    kms = sorted(k for g in groups for k in g)
+    if not kms:
+        return [(0.0, end_km)] if whole_road else []
+    if parsed.get("beyond"):
+        return [(kms[0], end_km)]
+    if each_place:
+        return [(min(g), max(g)) if len(g) > 1 else around(g[0]) for g in groups if g]
+    if kms[0] == kms[-1]:
+        return [around(kms[0])]
+    return [(kms[0], kms[-1])]
+
+
+def locate(text, corridors=None, model_id=None, news=False):
+    """Read an advisory and place it on every road it mentions.
+
+    Returns {status, places, parser, reason?, spans: [{corridor, from_km, to_km, places}]}.
+    """
+    corridors = corridors if corridors is not None else all_corridors()
+    status = classify(text, news=news)
+    out = {"status": status, "places": [], "parser": "keywords", "spans": []}
+    for c in corridors:
+        if not (_mentioned_places(c, text) or _names_road(c, text)):
+            continue
+        parsed = None
+        if model_id:
+            try:
+                parsed = parse_with_bedrock(c, text, model_id)
+            except Exception as e:   # fall back rather than fail the request
+                out["note"] = f"Bedrock unavailable, used keyword parser ({str(e)[:120]})"
+        if parsed is None:
+            parsed = parse_with_keywords(c, text)
+        spans = _spans(c, parsed, _names_road(c, text), each_place=news and status == "caution")
+        if not spans:
+            continue
+        out["spans"] += [{"corridor": c["id"], "from_km": round(a, 2), "to_km": round(b, 2),
+                          "places": parsed["places"]} for a, b in spans]
+        out["places"] += [p for p in parsed["places"] if p not in out["places"]]
+        out["parser"] = parsed["parser"]
+        if parsed.get("reason"):
+            out["reason"] = parsed["reason"]
+        if parsed["parser"] == "bedrock" and not news:
+            out["status"] = parsed["status"]
+    if out["status"] == "caution":
+        out["topic"] = caution_topic(text)
+    return out
+
+
+def parse_advisory(text, valid_until=None):
+    """A pasted official notice -> stored advisory."""
+    found = locate(text, model_id=os.environ.get("BEDROCK_MODEL_ID"))
+    return {**found, "status": found["status"] or "caution", "text": text, "valid_until": valid_until,
+            "source": "official"}
+
+
+def ranges_on_trip(adv, trip):
+    """Where on this trip the advisory applies: a list of (from_km, to_km)."""
+    spans = adv.get("spans")
+    if spans is None and adv.get("from_km") is not None:     # saved before spans existed
+        spans = [{"corridor": "manali-keylong", "from_km": adv["from_km"], "to_km": adv["to_km"]}]
+    out = []
+    for s in spans or []:
+        r = span_on_trip(trip, s["corridor"], s["from_km"], s["to_km"])
+        if r:
+            out.append(r)
+    return out
+
+
+def advisory_applies(ranges, stretch, eta, adv):
+    if adv.get("valid_until") and eta > datetime.fromisoformat(adv["valid_until"]):
+        return False
+    return any(stretch.km_end > a and stretch.km_start < b for a, b in ranges)
+
+
+def advisory_hazard(adv, vehicle):
+    status, news = adv["status"], adv.get("source") == "news"
+    who = "news report" if news else "official advisory"
+    if status == "closed":
+        level = "red" if news else "closed"
+        title = "Reported closed" if news else "Road closed"
+    elif status == "4x4_only":
+        if vehicle["four_wd"]:
+            level = "green" if vehicle["chains"] else "yellow"
+        else:
+            level = "red"
+        title = "Only 4×4 vehicles allowed" + (": police may also insist on chains" if level == "yellow" else "")
+    elif status == "open":
+        level, title = "green", "Reported open again"
+    else:
+        level, title = "yellow", adv.get("topic") or "Caution advisory"
+    detail = adv.get("title") or adv.get("reason") or adv.get("text", "")
+    return {"type": "news" if news else "official", "level": level,
+            "message": f"{title} ({who}): {detail}"[:300],
+            "data": {"status": status, "source": adv.get("source", "official"), "detail": detail[:240],
+                     "link": adv.get("link"), "publisher": adv.get("publisher"),
+                     "published": adv.get("published"), "id": adv.get("id"), "title": title}}
+
+
+def report_weight(report, now):
+    age_h = max(0.0, (now - datetime.fromisoformat(report["created_at"])).total_seconds() / 3600)
+    return 0.5 ** (age_h / REPORT_HALF_LIFE_H)
+
+
+def report_hazard(route, report, stretch, now):
+    kms = place_km(route, report["place"])
+    if not kms or min(abs(stretch.km_mid - k) for k in kms) > REPORT_RADIUS_KM:
+        return None
+    w = report_weight(report, now)
+    if w < REPORT_MIN_WEIGHT:
+        return None
+    kind = report.get("kind", "other")
+    if kind == "clear":
+        level = "green"   # a "clear" report never overrides a forecast or official warning
+    elif kind == "blocked":
+        level = "red" if w >= 0.5 else "yellow"
+    else:
+        level = "yellow"
+    age_min = int((now - datetime.fromisoformat(report["created_at"])).total_seconds() // 60)
+    note = report.get("note", "").strip()
+    return {"type": "report", "level": level,
+            "message": f"Traveller report {age_min} min ago near {report['place']}: {kind}"
+                       + (f" ({note[:120]})" if note else "") + ".",
+            "data": {"kind": kind, "place": report["place"], "age_min": age_min, "note": note[:120]}}
